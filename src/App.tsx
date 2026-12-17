@@ -5,6 +5,7 @@ import { Activity, ArrowDown, ArrowLeft, ArrowUp, ArrowUpRight, Check, ChevronDo
 import { createRealtimeClient } from './realtime'
 import { useWorkspace } from './store'
 import { getImageMimeType } from './assets'
+import { fitImageToCanvas, resizeFromCorner, type ResizeCorner } from './editorGeometry'
 import { createLayer, type AnimationPreset, type OverlayLayer, type OverlayProject, type RendererSnapshot, type StudioAsset } from './types'
 
 type AssetUrls = Record<string, string>
@@ -169,7 +170,7 @@ function Editor() {
   const urls = useAssetUrls(assets)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [showGrid, setShowGrid] = useState(false)
-  const [zoom, setZoom] = useState(50)
+  const [zoom, setZoom] = useState(70)
   const [tab, setTab] = useState<'layers' | 'assets'>('layers')
   const [saved, setSaved] = useState(true)
   const [history, setHistory] = useState<OverlayProject[]>([])
@@ -177,6 +178,7 @@ function Editor() {
   const fileInput = useRef<HTMLInputElement>(null)
   const stageRef = useRef<HTMLDivElement>(null)
   const dragging = useRef<{ id: string; pointerX: number; pointerY: number; startX: number; startY: number } | null>(null)
+  const resizing = useRef<{ id: string; pointerX: number; pointerY: number; start: { x: number; y: number; width: number; height: number }; corner: ResizeCorner } | null>(null)
   const live = project?.layers.find((layer) => layer.id === selectedId) ?? null
 
   useEffect(() => {
@@ -190,8 +192,19 @@ function Editor() {
   const changeProject = (patch: Partial<OverlayProject>) => { remember(); setSaved(false); update(id, patch); window.setTimeout(() => setSaved(true), 500) }
   const changeLayer = (layerId: string, patch: Partial<OverlayLayer>) => { remember(); setSaved(false); updateLayer(id, layerId, patch); window.setTimeout(() => setSaved(true), 500) }
   const insertText = () => { const layer = createLayer('text', (project?.layers.length ?? 0) + 1); remember(); addLayer(id, layer); setSelectedId(layer.id) }
-  const insertAsset = (asset: StudioAsset) => {
-    const layer = { ...createLayer('image', (project?.layers.length ?? 0) + 1), name: asset.name.replace(/\.[^.]+$/, ''), assetId: asset.id }
+  const insertAsset = async (asset: StudioAsset, position?: { x: number; y: number }) => {
+    if (!project) return
+    let bounds = fitImageToCanvas(16, 9, project.width, project.height)
+    try {
+      const bitmap = await createImageBitmap(asset.blob)
+      bounds = fitImageToCanvas(bitmap.width, bitmap.height, project.width, project.height)
+      bitmap.close()
+    } catch { /* Keep a large 16:9 fallback for formats the browser cannot decode. */ }
+    if (position) {
+      bounds.x = Math.round(Math.max(0, Math.min(project.width - bounds.width, position.x - bounds.width / 2)))
+      bounds.y = Math.round(Math.max(0, Math.min(project.height - bounds.height, position.y - bounds.height / 2)))
+    }
+    const layer = { ...createLayer('image', project.layers.length + 1), ...bounds, name: asset.name.replace(/\.[^.]+$/, ''), assetId: asset.id }
     remember(); addLayer(id, layer); setSelectedId(layer.id)
   }
   const importFiles = async (files: FileList | File[]) => {
@@ -199,7 +212,7 @@ function Editor() {
     const supported = selected.filter((file) => getImageMimeType(file))
     if (selected.length && !supported.length) throw new Error('No supported images selected. Choose PNG, SVG, JPG, or WebP files.')
     if (supported.length < selected.length) alert('Unsupported files were skipped. Choose PNG, SVG, JPG, or WebP images.')
-    for (const file of supported) insertAsset(await addAsset(file))
+    for (const file of supported) await insertAsset(await addAsset(file))
   }
   const onFileChange = (event: ChangeEvent<HTMLInputElement>) => { if (event.target.files) void importFiles(event.target.files).catch((error: unknown) => alert(error instanceof Error ? error.message : 'Image import failed.')); event.target.value = '' }
   const undo = () => {
@@ -242,24 +255,43 @@ function Editor() {
     try {
       const payload = JSON.parse(event.dataTransfer.getData('application/x-frameforge-asset')) as { id: string }
       const asset = assets.find((item) => item.id === payload.id)
-      if (asset) { const layer = { ...createLayer('image', project.layers.length + 1), name: asset.name, assetId: asset.id, x, y }; remember(); addLayer(id, layer); setSelectedId(layer.id) }
+      if (asset) await insertAsset(asset, { x, y })
     } catch { /* non-studio drag */ }
   }
   const onPointerDown = (event: PointerEvent<HTMLDivElement>, layer: OverlayLayer) => {
     if (layer.locked || !project || !stageRef.current) return
+    const handle = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>('.resize-handle') : null
+    const corner = handle?.dataset.corner as ResizeCorner | undefined
+    if (corner) {
+      event.preventDefault(); event.stopPropagation(); setSelectedId(layer.id); remember(); setSaved(false)
+      resizing.current = { id: layer.id, pointerX: event.clientX, pointerY: event.clientY, start: { x: layer.x, y: layer.y, width: layer.width, height: layer.height }, corner }
+      event.currentTarget.setPointerCapture(event.pointerId)
+      return
+    }
     event.stopPropagation(); setSelectedId(layer.id); remember()
     dragging.current = { id: layer.id, pointerX: event.clientX, pointerY: event.clientY, startX: layer.x, startY: layer.y }
     event.currentTarget.setPointerCapture(event.pointerId)
   }
   const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!dragging.current || !project || !stageRef.current) return
+    if ((!dragging.current && !resizing.current) || !project || !stageRef.current) return
     const rect = stageRef.current.getBoundingClientRect()
+    if (resizing.current) {
+      const start = resizing.current
+      const bounds = resizeFromCorner(start.start, (event.clientX - start.pointerX) / rect.width * project.width, (event.clientY - start.pointerY) / rect.height * project.height, start.corner)
+      updateLayer(id, start.id, bounds)
+      return
+    }
     const start = dragging.current
+    if (!start) return
     const x = start.startX + (event.clientX - start.pointerX) / rect.width * project.width
     const y = start.startY + (event.clientY - start.pointerY) / rect.height * project.height
     updateLayer(id, start.id, { x: showGrid ? Math.round(x / 16) * 16 : x, y: showGrid ? Math.round(y / 16) * 16 : y })
   }
-  const onPointerUp = () => { if (dragging.current) { setSaved(false); dragging.current = null; window.setTimeout(() => setSaved(true), 450) } }
+  const onPointerUp = () => {
+    if (!dragging.current && !resizing.current) return
+    setSaved(false); dragging.current = null; resizing.current = null
+    window.setTimeout(() => setSaved(true), 450)
+  }
   const bringForward = (direction: number) => {
     if (!live || !project) return
     const sorted = [...project.layers].sort((a, b) => a.zIndex - b.zIndex)
@@ -276,9 +308,12 @@ function Editor() {
     <div className="editor-topbar"><Link to="/" className="editor-back"><ChevronLeft size={17} /><span>Studio</span></Link><span className="topbar-divider" /><div className="editor-project-name"><input aria-label="Overlay name" value={project.name} onChange={(event) => changeProject({ name: event.target.value })} /><span className="save-indicator"><span className={saved ? 'saved-check' : 'saving-pulse'}>{saved ? <Check size={11} /> : null}</span>{saved ? 'Saved locally' : 'Saving...'}</span></div><div className="editor-top-actions"><button className="icon-button" disabled={!history.length} title="Undo" onClick={undo}><Undo2 size={16} /></button><button className="icon-button" disabled={!future.length} title="Redo" onClick={redo}><Redo2 size={16} /></button><span className="topbar-divider" /><button className="button button-quiet editor-preview" onClick={() => window.open(`/overlay/${project.slug}`, '_blank')}><Eye size={14} />Preview</button><Link className="button button-primary editor-done" to="/control"><Play size={13} fill="currentColor" />Go live</Link></div></div>
     <div className="editor-body">
       <aside className="editor-tools"><button title="Select" className="tool-selected"><Move size={17} /></button><button title="Add text" onClick={insertText}><Type size={17} /></button><button title="Import image" onClick={() => fileInput.current?.click()}><ImagePlus size={17} /></button><span className="tool-divider" /><button title="Toggle grid" className={showGrid ? 'tool-selected' : ''} onClick={() => setShowGrid(!showGrid)}><Grid2X2 size={17} /></button><button title="Duplicate selected" onClick={duplicateLayer} disabled={!live}><Copy size={16} /></button><div className="tools-spacer" /><button title="Undo" disabled={!history.length} onClick={undo}><Undo2 size={16} /></button></aside>
-      <section className="canvas-workspace"><div className="canvas-toolbar"><div className="canvas-breadcrumb"><span>CANVAS</span><ChevronRight size={12} /><strong>{project.width} × {project.height}</strong></div><div className="canvas-tools"><button className="canvas-icon" title="Grid" onClick={() => setShowGrid(!showGrid)}><Grid2X2 size={15} className={showGrid ? 'accent-icon' : ''} /></button><span className="canvas-separator" /><button className="canvas-icon" onClick={() => setZoom(Math.max(25, zoom - 10))}>−</button><button className="zoom-value" onClick={() => setZoom(50)}>{zoom}%</button><button className="canvas-icon" onClick={() => setZoom(Math.min(100, zoom + 10))}>+</button><button className="canvas-icon" title="Fit canvas" onClick={() => setZoom(50)}><Move size={14} /></button></div></div>
-        <div className="stage-scroll" onDragOver={(event) => event.preventDefault()} onDrop={(event) => void handleDrop(event)}><div className="stage-space"><div ref={stageRef} className={`overlay-stage ${showGrid ? 'stage-grid' : ''}`} style={{ aspectRatio: `${project.width}/${project.height}`, width: `${zoom}%` }} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onClick={() => setSelectedId(null)}>{project.layers.filter((layer) => layer.visible).map((layer) => <div key={layer.id} className={`canvas-layer ${selectedId === layer.id ? 'layer-selected' : ''} ${layer.locked ? 'layer-locked' : ''}`} style={{ left: `${layer.x / project.width * 100}%`, top: `${layer.y / project.height * 100}%`, width: `${layer.width / project.width * 100}%`, height: `${layer.height / project.height * 100}%`, opacity: layer.opacity, transform: `rotate(${layer.rotation}deg)`, zIndex: layer.zIndex }} onPointerDown={(event) => onPointerDown(event, layer)} onClick={(event) => { event.stopPropagation(); setSelectedId(layer.id) }}>{layer.type === 'image' ? <img draggable={false} src={urls[layer.assetId ?? '']} alt={layer.name} /> : <span style={{ fontSize: `clamp(10px, ${layer.fontSize! / project.width * 100}cqw, ${layer.fontSize}px)`, color: layer.color, fontFamily: layer.fontFamily }}>{layer.text}</span>}{selectedId === layer.id && <><i className="selection-corner corner-tl" /><i className="selection-corner corner-tr" /><i className="selection-corner corner-bl" /><i className="selection-corner corner-br" /></>}</div>)}</div></div></div>
-        <div className="canvas-footer"><span><span className="canvas-ready-dot" />Transparent canvas</span><span>Drag to position <kbd>⌘</kbd><kbd>Z</kbd> Undo</span></div>
+      <section className="canvas-workspace"><div className="canvas-toolbar"><div className="canvas-breadcrumb"><span>CANVAS</span><ChevronRight size={12} /><strong>{project.width} × {project.height}</strong></div><div className="canvas-tools"><button className="canvas-icon" title="Toggle grid" aria-label="Toggle grid" onClick={() => setShowGrid(!showGrid)}><Grid2X2 size={15} className={showGrid ? 'accent-icon' : ''} /></button><span className="canvas-separator" /><button className="canvas-icon" title="Zoom out" aria-label="Zoom out" onClick={() => setZoom(Math.max(25, zoom - 10))}>−</button><button className="zoom-value" title="Reset zoom" aria-label={`Zoom ${zoom} percent. Reset zoom`} onClick={() => setZoom(70)}>{zoom}%</button><button className="canvas-icon" title="Zoom in" aria-label="Zoom in" onClick={() => setZoom(Math.min(100, zoom + 10))}>+</button><button className="canvas-icon" title="Fit canvas" aria-label="Fit canvas" onClick={() => setZoom(70)}><Move size={14} /></button></div></div>
+        <div className="stage-scroll" onDragOver={(event) => event.preventDefault()} onDrop={(event) => void handleDrop(event)}><div className="stage-space"><div ref={stageRef} className={`overlay-stage ${showGrid ? 'stage-grid' : ''}`} style={{ aspectRatio: `${project.width}/${project.height}`, width: `${zoom}%` }} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp} onClick={() => setSelectedId(null)}>
+          {!project.layers.some((layer) => layer.visible) && <div className="canvas-empty-state"><ImagePlus size={23} /><strong>Start building your overlay</strong><span>Drop artwork here, or add a graphic or text layer.</span><button className="button button-primary" onClick={() => fileInput.current?.click()}><Upload size={14} />Import a graphic</button><button className="canvas-empty-text" onClick={insertText}>Add a text layer</button></div>}
+          {project.layers.filter((layer) => layer.visible).map((layer) => <div key={layer.id} className={`canvas-layer ${selectedId === layer.id ? 'layer-selected' : ''} ${layer.locked ? 'layer-locked' : ''}`} style={{ left: `${layer.x / project.width * 100}%`, top: `${layer.y / project.height * 100}%`, width: `${layer.width / project.width * 100}%`, height: `${layer.height / project.height * 100}%`, opacity: layer.opacity, transform: `rotate(${layer.rotation}deg)`, zIndex: layer.zIndex }} onPointerDown={(event) => onPointerDown(event, layer)} onClick={(event) => { event.stopPropagation(); setSelectedId(layer.id) }}>{layer.type === 'image' ? <img draggable={false} src={urls[layer.assetId ?? '']} alt={layer.name} /> : <span style={{ fontSize: `clamp(10px, ${layer.fontSize! / project.width * 100}cqw, ${layer.fontSize}px)`, color: layer.color, fontFamily: layer.fontFamily }}>{layer.text}</span>}{selectedId === layer.id && !layer.locked && <><button type="button" className="selection-corner resize-handle corner-tl" data-corner="top-left" aria-label={`Resize ${layer.name} from top left`} /><button type="button" className="selection-corner resize-handle corner-tr" data-corner="top-right" aria-label={`Resize ${layer.name} from top right`} /><button type="button" className="selection-corner resize-handle corner-bl" data-corner="bottom-left" aria-label={`Resize ${layer.name} from bottom left`} /><button type="button" className="selection-corner resize-handle corner-br" data-corner="bottom-right" aria-label={`Resize ${layer.name} from bottom right`} /></>}</div>)}
+        </div></div></div>
+        <div className="canvas-footer"><span><span className="canvas-ready-dot" />Transparent canvas</span><span>Drag to move · corner handles to resize <kbd>⌘</kbd><kbd>Z</kbd> Undo</span></div>
       </section>
       <aside className="editor-inspector"><div className="inspector-tabs"><button className={tab === 'layers' ? 'active' : ''} onClick={() => setTab('layers')}>Layers <span>{project.layers.length}</span></button><button className={tab === 'assets' ? 'active' : ''} onClick={() => setTab('assets')}>Assets <span>{assets.length}</span></button><button title="Canvas dimensions" onClick={() => { const width = prompt('Canvas width in pixels', String(project.width)); if (width === null) return; const height = prompt('Canvas height in pixels', String(project.height)); if (height === null) return; const nextWidth = Number(width); const nextHeight = Number(height); if (Number.isInteger(nextWidth) && Number.isInteger(nextHeight) && nextWidth > 0 && nextHeight > 0) changeProject({ width: nextWidth, height: nextHeight }) }}><Settings2 size={16} /></button></div>
         {tab === 'layers' ? <><div className="layer-list-head"><span>SCENE CONTENTS</span><button onClick={insertText} title="Add layer"><Plus size={15} /></button></div><div className="layer-list">{sortedLayers.map((layer) => <div key={layer.id} className={`layer-row ${selectedId === layer.id ? 'selected' : ''}`} onClick={() => setSelectedId(layer.id)}><span className="layer-kind">{layer.type === 'text' ? <Type size={14} /> : <ImagePlus size={14} />}</span><span className="layer-name">{layer.name}</span><button className="layer-eye" title={layer.visible ? 'Hide' : 'Show'} onClick={(event) => { event.stopPropagation(); changeLayer(layer.id, { visible: !layer.visible }) }}>{layer.visible ? <Eye size={13} /> : <EyeOff size={13} />}</button><button className={`layer-lock ${layer.locked ? 'is-locked' : ''}`} title={layer.locked ? 'Unlock' : 'Lock'} onClick={(event) => { event.stopPropagation(); changeLayer(layer.id, { locked: !layer.locked }) }}><LockKeyhole size={12} /></button></div>)}{project.layers.length === 0 && <div className="empty-layers"><Layers3 size={19} /><span>Your canvas is a blank slate.</span><button onClick={insertText}>Add a text layer</button></div>}</div><div className="inspector-properties">{live ? <><div className="property-heading"><div><span className="eyebrow">SELECTED LAYER</span><strong>{live.name}</strong></div><button className="delete-layer" title="Delete layer" onClick={() => { deleteLayer(id, live.id); setSelectedId(null) }}><Trash2 size={14} /></button></div><div className="property-group"><label>Layer name<input value={live.name} onChange={(event) => changeLayer(live.id, { name: event.target.value })} /></label>{live.type === 'text' && <><label>Text content<textarea rows={2} value={live.text ?? ''} onChange={(event) => changeLayer(live.id, { text: event.target.value })} /></label><div className="property-split"><label>Font size<input type="number" min="8" max="240" value={live.fontSize ?? 48} onChange={(event) => changeLayer(live.id, { fontSize: Number(event.target.value) })} /></label><label>Color<input type="color" value={live.color ?? '#ffffff'} onChange={(event) => changeLayer(live.id, { color: event.target.value })} /></label></div></>}</div><div className="property-group"><div className="group-label">POSITION & SIZE</div><div className="property-grid"><label>X<input type="number" value={Math.round(live.x)} onChange={(event) => changeLayer(live.id, { x: Number(event.target.value) })} /></label><label>Y<input type="number" value={Math.round(live.y)} onChange={(event) => changeLayer(live.id, { y: Number(event.target.value) })} /></label><label>W<input type="number" value={Math.round(live.width)} onChange={(event) => changeLayer(live.id, { width: Number(event.target.value) })} /></label><label>H<input type="number" value={Math.round(live.height)} onChange={(event) => changeLayer(live.id, { height: Number(event.target.value) })} /></label></div><label className="range-label">Opacity <span>{Math.round(live.opacity * 100)}%</span><input type="range" min="0" max="1" step="0.01" value={live.opacity} onChange={(event) => changeLayer(live.id, { opacity: Number(event.target.value) })} /></label><label className="range-label">Rotation <span>{live.rotation}°</span><input type="range" min="-180" max="180" value={live.rotation} onChange={(event) => changeLayer(live.id, { rotation: Number(event.target.value) })} /></label></div><div className="property-group animation-group"><div className="group-label"><span><WandSparkles size={13} /> MOTION</span><button className="mini-play" title="Preview animation" onClick={() => setSelectedId(live.id)}><Play size={11} fill="currentColor" /></button></div><label>Entrance<select value={live.animation.preset} onChange={(event) => changeLayer(live.id, { animation: { ...live.animation, preset: event.target.value as AnimationPreset } })}>{presetNames.map((preset) => <option key={preset} value={preset}>{preset.replace('-', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase())}</option>)}</select></label><div className="property-split"><label>Duration (s)<input type="number" min="0" max="10" step="0.1" value={live.animation.duration} onChange={(event) => changeLayer(live.id, { animation: { ...live.animation, duration: Number(event.target.value) } })} /></label><label>Delay (s)<input type="number" min="0" max="10" step="0.1" value={live.animation.delay} onChange={(event) => changeLayer(live.id, { animation: { ...live.animation, delay: Number(event.target.value) } })} /></label></div><label className="select-label">Easing<select value={live.animation.easing} onChange={(event) => changeLayer(live.id, { animation: { ...live.animation, easing: event.target.value } })}><option value="easeOut">Ease out</option><option value="easeInOut">Ease in out</option><option value="linear">Linear</option><option value="anticipate">Anticipate</option><option value="circOut">Circ out</option></select></label><label className="check-label"><input type="checkbox" checked={live.animation.loop} onChange={(event) => changeLayer(live.id, { animation: { ...live.animation, loop: event.target.checked } })} />Loop idle animation</label></div><div className="layer-order-actions"><button onClick={() => bringForward(1)}><ArrowUp size={13} />Bring forward</button><button onClick={() => bringForward(-1)}><ArrowDown size={13} />Send backward</button></div></> : <div className="select-hint"><Move size={20} /><span>Select a layer to edit its properties.</span></div>}</div></> : <div className="inspector-assets"><button className="button button-primary asset-upload-button" onClick={() => fileInput.current?.click()}><Upload size={14} />Import assets</button>{assets.map((asset) => <button draggable key={asset.id} className="inspector-asset" onDragStart={(event) => event.dataTransfer.setData('application/x-frameforge-asset', JSON.stringify({ id: asset.id }))} onClick={() => insertAsset(asset)}><img src={urls[asset.id]} alt="" /><span>{asset.name}</span><Plus size={13} /></button>)}</div>}
