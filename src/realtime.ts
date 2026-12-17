@@ -35,7 +35,8 @@ export const createRealtimeClient = (onMessage: (message: RealtimeMessage) => vo
         if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
         return
       }
-      const authenticated = message.type === 'publish' && authToken ? { ...message, authToken } : message
+      const currentToken = authToken ?? (typeof sessionStorage === 'undefined' ? null : sessionStorage.getItem('frameforge-control-token'))
+      const authenticated = (message.type === 'publish' || message.type === 'delete') && currentToken ? { ...message, authToken: currentToken } : message
       if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(authenticated))
       else pending.push(authenticated)
     },

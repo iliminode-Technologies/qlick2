@@ -26,11 +26,12 @@ const queueSave = (overlay: OverlayProject) => {
   }, 160))
 }
 
-const queuePublish = (overlay: OverlayProject, assets: StudioAsset[]) => {
+const queuePublish = (overlay: OverlayProject, assets: StudioAsset[], isCurrent: () => boolean = () => true) => {
   const previous = pendingPublishes.get(overlay.id)
   if (previous) clearTimeout(previous)
   pendingPublishes.set(overlay.id, setTimeout(async () => {
     pendingPublishes.delete(overlay.id)
+    if (!isCurrent()) return
     if (typeof window === 'undefined') return
     realtime ??= createRealtimeClient(() => {}, sessionStorage.getItem('frameforge-control-token') ?? undefined)
     const data = await Promise.all(assets.map(async (asset) => {
@@ -38,6 +39,7 @@ const queuePublish = (overlay: OverlayProject, assets: StudioAsset[]) => {
       if (!payload) { payload = blobToDataUrl(asset.blob); dataUrlCache.set(asset.id, payload) }
       return [asset.id, await payload] as const
     }))
+    if (!isCurrent()) return
     realtime?.send({ type: 'publish', overlayId: overlay.id, snapshot: { overlay, assets: Object.fromEntries(data) } })
   }, 180))
 }
@@ -79,7 +81,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   overlays: [], assets: [], loaded: false,
   publishAll() {
     const { overlays, assets } = get()
-    overlays.forEach((overlay) => queuePublish(overlay, assets))
+    overlays.forEach((overlay) => queuePublish(overlay, assets, () => get().overlays.some((item) => item.id === overlay.id)))
   },
   load() {
     if (get().loaded) return Promise.resolve()
@@ -107,11 +109,21 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     const updated = { ...overlay, ...patch, updatedAt: Date.now() }
     set((state) => ({ overlays: state.overlays.map((item) => item.id === id ? updated : item) }))
     queueSave(updated)
-    queuePublish(updated, get().assets)
+    queuePublish(updated, get().assets, () => get().overlays.some((item) => item.id === id))
   },
   delete(id) {
+    const pendingSave = pendingSaves.get(id)
+    if (pendingSave) clearTimeout(pendingSave)
+    pendingSaves.delete(id)
+    const pendingPublish = pendingPublishes.get(id)
+    if (pendingPublish) clearTimeout(pendingPublish)
+    pendingPublishes.delete(id)
     set((state) => ({ overlays: state.overlays.filter((item) => item.id !== id) }))
     void removeOverlay(id)
+    if (typeof window !== 'undefined') {
+      realtime ??= createRealtimeClient(() => {}, sessionStorage.getItem('frameforge-control-token') ?? undefined)
+      realtime.send({ type: 'delete', overlayId: id })
+    }
   },
   addLayer(overlayId, layer) {
     const overlay = get().overlays.find((item) => item.id === overlayId)

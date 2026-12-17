@@ -8,10 +8,12 @@ export interface LayerAnimation {
   loop: boolean
 }
 
+export type ShapeKind = 'rectangle' | 'ellipse' | 'triangle' | 'line'
+
 export interface OverlayLayer {
   id: string
   name: string
-  type: 'image' | 'text'
+  type: 'image' | 'text' | 'shape'
   assetId?: string
   x: number
   y: number
@@ -26,6 +28,10 @@ export interface OverlayLayer {
   fontSize?: number
   fontFamily?: string
   color?: string
+  shapeKind?: ShapeKind
+  fillColor?: string
+  strokeColor?: string
+  strokeWidth?: number
   animation: LayerAnimation
 }
 
@@ -59,7 +65,7 @@ export interface RendererSnapshot {
 }
 
 export interface RealtimeMessage {
-  type: 'subscribe' | 'publish' | 'snapshot' | 'state'
+  type: 'subscribe' | 'publish' | 'delete' | 'snapshot' | 'state'
   overlayId?: string
   overlaySlug?: string
   snapshot?: RendererSnapshot
@@ -72,18 +78,19 @@ export const defaultAnimation = (): LayerAnimation => ({
 
 export const createLayer = (type: OverlayLayer['type'], count: number): OverlayLayer => ({
   id: crypto.randomUUID(),
-  name: type === 'text' ? `Text ${count}` : `Image ${count}`,
+  name: type === 'text' ? `Text ${count}` : type === 'shape' ? `Shape ${count}` : `Image ${count}`,
   type,
-  x: type === 'text' ? 100 : 360,
-  y: type === 'text' ? 100 : 202,
-  width: type === 'text' ? 620 : 1200,
-  height: type === 'text' ? 120 : 675,
+  x: type === 'text' ? 100 : type === 'shape' ? 680 : 360,
+  y: type === 'text' ? 100 : type === 'shape' ? 380 : 202,
+  width: type === 'text' ? 620 : type === 'shape' ? 560 : 1200,
+  height: type === 'text' ? 120 : type === 'shape' ? 320 : 675,
   opacity: 1,
   rotation: 0,
   visible: true,
   locked: false,
   zIndex: count,
   ...(type === 'text' ? { text: 'Your headline', fontSize: 64, fontFamily: 'Inter, sans-serif', color: '#ffffff' } : {}),
+  ...(type === 'shape' ? { shapeKind: 'rectangle' as const, fillColor: '#d4ff68', strokeColor: '#ffffff', strokeWidth: 0 } : {}),
   animation: defaultAnimation(),
 })
 

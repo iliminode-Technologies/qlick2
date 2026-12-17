@@ -71,6 +71,19 @@ webSocketServer.on('connection', (socket) => {
         }
       }
       await persistSnapshots()
+      return
+    }
+    if (message.type === 'delete' && message.overlayId) {
+      if (controlToken && message.authToken !== controlToken) return
+      snapshots.delete(message.overlayId)
+      for (const client of webSocketServer.clients) {
+        const clientSubscriptions = subscriptions.get(client)
+        if (!clientSubscriptions?.delete(message.overlayId)) continue
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(JSON.stringify({ type: 'delete', overlayId: message.overlayId } satisfies RealtimeMessage))
+        }
+      }
+      await persistSnapshots()
     }
   })
 })

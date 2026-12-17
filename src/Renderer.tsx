@@ -4,6 +4,7 @@ import { useLocation } from 'react-router-dom'
 import { createRealtimeClient } from './realtime'
 import { useWorkspace } from './store'
 import type { AnimationPreset, OverlayProject, RealtimeMessage, RendererSnapshot, StudioAsset } from './types'
+import ShapeGraphic from './ShapeGraphic'
 
 type AssetUrls = Record<string, string>
 
@@ -86,6 +87,11 @@ export default function Renderer() {
       .then((result) => { if (result?.snapshot) applySnapshot(result.snapshot, 'http') })
       .catch(() => undefined)
     const client = createRealtimeClient((message: RealtimeMessage) => {
+      if (message.type === 'delete') {
+        setRemoteSnapshot(true)
+        setSnapshot(null)
+        return
+      }
       if (message.type !== 'snapshot' || !message.snapshot || message.snapshot.overlay.slug !== slug) return
       applySnapshot(message.snapshot, 'websocket')
     })
@@ -93,8 +99,8 @@ export default function Renderer() {
     return () => { active = false; client.close() }
   }, [slug])
 
-  const active: OverlayProject | undefined = snapshot?.overlay ?? localProject
+  const active: OverlayProject | undefined = snapshot?.overlay ?? (remoteSnapshot ? undefined : localProject)
   if (!active) return null
   const remoteAssets = snapshot?.assets ?? {}
-  return <div className="renderer-page"><div className="renderer-canvas" style={{ aspectRatio: `${active.width}/${active.height}`, width: `min(100vw, ${active.width / active.height * 100}vh)`, maxHeight: '100vh', position: 'relative', overflow: 'hidden' }}>{active.layers.filter((layer) => layer.visible).sort((a, b) => a.zIndex - b.zIndex).map((layer) => <motion.div key={`${layer.id}-${action === 'reset' ? active.transitionToken : ''}`} className="renderer-layer" initial={initialFor(layer.animation.preset)} animate={renderVisible ? { opacity: layer.opacity, x: 0, y: 0, scale: 1, rotate: layer.rotation, rotateY: 0, skewX: 0, filter: 'blur(0px)', clipPath: 'inset(0 0% 0 0)' } : initialFor(layer.animation.preset)} transition={{ duration: layer.animation.duration, delay: layer.animation.delay, ease: layer.animation.easing as never, repeat: layer.animation.loop ? Infinity : 0, repeatType: 'reverse', type: layer.animation.preset === 'elastic' || layer.animation.preset === 'bounce' ? 'spring' : 'tween' }} style={{ left: `${layer.x / active.width * 100}%`, top: `${layer.y / active.height * 100}%`, width: `${layer.width / active.width * 100}%`, height: `${layer.height / active.height * 100}%`, zIndex: layer.zIndex, position: 'absolute' }}>{layer.type === 'image' ? <img src={localUrls[layer.assetId ?? ''] ?? remoteAssets[layer.assetId ?? '']} alt="" /> : <span style={{ fontSize: `${(layer.fontSize ?? 32) / active.width * 100}cqw`, fontFamily: layer.fontFamily, color: layer.color }}>{layer.text?.replaceAll('{{timer}}', formatTimer(snapshot?.timerValue ?? 0))}</span>}</motion.div>)}</div></div>
+  return <div className="renderer-page"><div className="renderer-canvas" style={{ aspectRatio: `${active.width}/${active.height}`, width: `min(100vw, ${active.width / active.height * 100}vh)`, maxHeight: '100vh', position: 'relative', overflow: 'hidden' }}>{active.layers.filter((layer) => layer.visible).sort((a, b) => a.zIndex - b.zIndex).map((layer) => <motion.div key={`${layer.id}-${action === 'reset' ? active.transitionToken : ''}`} className="renderer-layer" initial={initialFor(layer.animation.preset)} animate={renderVisible ? { opacity: layer.opacity, x: 0, y: 0, scale: 1, rotate: layer.rotation, rotateY: 0, skewX: 0, filter: 'blur(0px)', clipPath: 'inset(0 0% 0 0)' } : initialFor(layer.animation.preset)} transition={{ duration: layer.animation.duration, delay: layer.animation.delay, ease: layer.animation.easing as never, repeat: layer.animation.loop ? Infinity : 0, repeatType: 'reverse', type: layer.animation.preset === 'elastic' || layer.animation.preset === 'bounce' ? 'spring' : 'tween' }} style={{ left: `${layer.x / active.width * 100}%`, top: `${layer.y / active.height * 100}%`, width: `${layer.width / active.width * 100}%`, height: `${layer.height / active.height * 100}%`, zIndex: layer.zIndex, position: 'absolute' }}>{layer.type === 'image' ? <img src={localUrls[layer.assetId ?? ''] ?? remoteAssets[layer.assetId ?? '']} alt="" /> : layer.type === 'shape' ? <ShapeGraphic kind={layer.shapeKind ?? 'rectangle'} fill={layer.fillColor ?? '#d4ff68'} stroke={layer.strokeColor ?? '#ffffff'} strokeWidth={layer.strokeWidth ?? 0} /> : <span style={{ fontSize: `${(layer.fontSize ?? 32) / active.width * 100}cqw`, fontFamily: layer.fontFamily, color: layer.color }}>{layer.text?.replaceAll('{{timer}}', formatTimer(snapshot?.timerValue ?? 0))}</span>}</motion.div>)}</div></div>
 }
